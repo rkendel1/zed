@@ -149,6 +149,11 @@ pub struct AuthServerMetadata {
     pub grant_types_supported: Option<Vec<String>>,
     pub code_challenge_methods_supported: Option<Vec<String>>,
     pub client_id_metadata_document_supported: bool,
+    /// Whether the server includes the RFC 9207 `iss` parameter in
+    /// authorization responses. When advertised, a callback without `iss`
+    /// must be rejected.
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
 }
 
 /// The result of client registration — either CIMD or DCR.
@@ -728,8 +733,40 @@ pub fn dcr_registration_body(
         "redirect_uris": [redirect_uri],
         "grant_types": grant_types,
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none"
+        "token_endpoint_auth_method": "none",
+        // Zed is a native app using a loopback redirect. MCP 2026-07-28
+        // requires clients to declare this to avoid OpenID Connect redirect
+        // URI conflicts (SEP-837).
+        "application_type": "native"
     })
+}
+
+/// Validate the `iss` authorization-response parameter against the recorded
+/// issuer, per RFC 9207 (required by MCP 2026-07-28 to mitigate authorization
+/// server mix-up attacks). A present `iss` must match the issuer whose
+/// authorization endpoint the flow started at; a missing one is accepted
+/// only when the authorization server does not advertise RFC 9207 support.
+pub fn validate_issuer(callback_iss: Option<&str>, metadata: &AuthServerMetadata) -> Result<()> {
+    let issuer = &metadata.issuer;
+    let Some(callback_iss) = callback_iss else {
+        // RFC 9207: a server that advertises issuer identification must
+        // send `iss` on every authorization response — its absence is how a
+        // mix-up attacker would evade the check.
+        anyhow::ensure!(
+            !metadata.authorization_response_iss_parameter_supported,
+            "OAuth callback is missing the 'iss' parameter, but the authorization server \
+             advertises RFC 9207 support; refusing to redeem the authorization code"
+        );
+        return Ok(());
+    };
+    let callback_iss =
+        Url::parse(callback_iss).context("invalid 'iss' parameter in OAuth callback")?;
+    anyhow::ensure!(
+        callback_iss == *issuer,
+        "OAuth callback 'iss' parameter ({callback_iss}) does not match the authorization \
+         server ({issuer}); refusing to redeem the authorization code"
+    );
+    Ok(())
 }
 
 // -- Discovery (async, hits real endpoints) ----------------------------------
@@ -835,6 +872,9 @@ pub async fn fetch_auth_server_metadata(
                     code_challenge_methods_supported: response.code_challenge_methods_supported,
                     client_id_metadata_document_supported: response
                         .client_id_metadata_document_supported
+                        .unwrap_or(false),
+                    authorization_response_iss_parameter_supported: response
+                        .authorization_response_iss_parameter_supported
                         .unwrap_or(false),
                 });
             }
@@ -1054,6 +1094,8 @@ async fn post_token_request(
 pub struct OAuthCallback {
     pub code: String,
     pub state: String,
+    /// The `iss` authorization-response parameter (RFC 9207), when present.
+    pub iss: Option<String>,
 }
 
 impl std::fmt::Debug for OAuthCallback {
@@ -1073,6 +1115,7 @@ impl OAuthCallback {
         Ok(Self {
             code: params.code,
             state: params.state,
+            iss: params.iss,
         })
     }
 }
@@ -1098,6 +1141,7 @@ pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAut
             Ok(Ok(params)) => Ok(OAuthCallback {
                 code: params.code,
                 state: params.state,
+                iss: params.iss,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(anyhow!(
@@ -1162,6 +1206,8 @@ struct AuthServerMetadataResponse {
     grant_types_supported: Option<Vec<String>>,
     #[serde(default)]
     code_challenge_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: Option<bool>,
     #[serde(default)]
     client_id_metadata_document_supported: Option<bool>,
 }
@@ -1664,6 +1710,7 @@ mod tests {
             scopes_supported: None,
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: true,
+            authorization_response_iss_parameter_supported: false,
             grant_types_supported: None,
         };
         assert_eq!(
@@ -1685,6 +1732,7 @@ mod tests {
             scopes_supported: None,
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: false,
             grant_types_supported: None,
         };
         assert_eq!(
@@ -1705,6 +1753,7 @@ mod tests {
             scopes_supported: None,
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: false,
             grant_types_supported: None,
         };
         assert_eq!(
@@ -1762,6 +1811,7 @@ mod tests {
             scopes_supported: None,
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: true,
+            authorization_response_iss_parameter_supported: false,
             grant_types_supported: None,
         };
         let pkce = PkceChallenge {
@@ -1805,6 +1855,7 @@ mod tests {
             scopes_supported: None,
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: false,
             grant_types_supported: None,
         };
         let pkce = PkceChallenge {
@@ -1903,6 +1954,49 @@ mod tests {
         assert_eq!(body["grant_types"][1], "refresh_token");
         assert_eq!(body["response_types"][0], "code");
         assert_eq!(body["token_endpoint_auth_method"], "none");
+        assert_eq!(body["application_type"], "native");
+    }
+
+    #[test]
+    fn test_validate_issuer() {
+        let metadata = |iss_supported| AuthServerMetadata {
+            issuer: Url::parse("https://auth.example.com").unwrap(),
+            authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
+            token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+            registration_endpoint: None,
+            scopes_supported: None,
+            grant_types_supported: None,
+            code_challenge_methods_supported: None,
+            client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: iss_supported,
+        };
+
+        // A missing iss parameter is accepted only while the authorization
+        // server does not advertise RFC 9207 support; once advertised, its
+        // absence is how a mix-up attacker would evade the check.
+        validate_issuer(None, &metadata(false)).unwrap();
+        validate_issuer(None, &metadata(true)).unwrap_err();
+
+        validate_issuer(Some("https://auth.example.com"), &metadata(true)).unwrap();
+        // URL normalization differences don't cause false mismatches.
+        validate_issuer(Some("https://auth.example.com/"), &metadata(true)).unwrap();
+        // A different issuer (mix-up attack) is rejected.
+        validate_issuer(Some("https://attacker.example.com"), &metadata(false)).unwrap_err();
+        validate_issuer(Some("not a url"), &metadata(false)).unwrap_err();
+        validate_issuer(Some(""), &metadata(false)).unwrap_err();
+    }
+
+    #[test]
+    fn test_oauth_callback_parses_iss() {
+        let callback =
+            OAuthCallback::parse_query("code=abc&state=xyz&iss=https%3A%2F%2Fauth.example.com")
+                .unwrap();
+        assert_eq!(callback.code, "abc");
+        assert_eq!(callback.state, "xyz");
+        assert_eq!(callback.iss.as_deref(), Some("https://auth.example.com"));
+
+        let callback = OAuthCallback::parse_query("code=abc&state=xyz").unwrap();
+        assert!(callback.iss.is_none());
     }
 
     #[test]
@@ -2450,6 +2544,7 @@ mod tests {
                 scopes_supported: None,
                 code_challenge_methods_supported: Some(vec!["S256".into()]),
                 client_id_metadata_document_supported: true,
+                authorization_response_iss_parameter_supported: false,
                 grant_types_supported: None,
             };
 
@@ -2527,6 +2622,7 @@ mod tests {
                 scopes_supported: None,
                 code_challenge_methods_supported: Some(vec!["S256".into()]),
                 client_id_metadata_document_supported: true,
+                authorization_response_iss_parameter_supported: false,
                 grant_types_supported: None,
             };
 
